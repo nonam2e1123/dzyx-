@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>手势控制圣诞树 - 你的专属版</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #050505; font-family: 'Microsoft YaHei', sans-serif; }
+        #canvas-container { width: 100vw; height: 100vh; position: absolute; top: 0; left: 0; z-index: 1; }
+        /* 摄像头预览窗口 */
+        #video-container {
+            position: absolute; bottom: 20px; right: 20px; width: 160px; height: 120px;
+            z-index: 2; border: 2px solid #ffd700; border-radius: 8px; overflow: hidden;
+            transform: scaleX(-1); /* 镜像翻转 */
+            opacity: 0.7;
+        }
+        video { width: 100%; height: 100%; object-fit: cover; }
+        
+        /* UI 界面 */
+        #ui-layer {
+            position: absolute; top: 20px; left: 20px; z-index: 3; color: #ffd700;
+            text-shadow: 0 0 10px #ffd700; pointer-events: none;
+        }
+        
+        /* 加载动画 */
+        #loading {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: #ffd700; font-size: 24px; z-index: 10; display: flex; flex-direction: column; align-items: center;
+        }
+        .loader {
+            border: 4px solid #333; border-top: 4px solid #ffd700; border-radius: 50%;
+            width: 40px; height: 40px; animation: spin 1s linear infinite; margin-bottom: 15px;
+        }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+        .instruction { font-size: 14px; color: #88aa88; margin-top: 5px; }
+    </style>
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+                "@mediapipe/hands": "https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js",
+                "gsap": "https://unpkg.com/gsap@3.12.5/index.js"
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <div id="loading">
+        <div class="loader"></div>
+        <div>正在启动摄像头与AI模型...<br>请允许摄像头权限</div>
+    </div>
+
+    <div id="ui-layer">
+        <h1>🎄 魔法手势圣诞树</h1>
+        <div>
+            <span style="color: #ff4444">✊ 握拳:</span> 变成圣诞树 | 
+            <span style="color: #44ff44">🖐 张开手:</span> 炸开成星云 | 
+            <span style="color: #4488ff">👌 捏合手指:</span> 召唤你的照片
+        </div>
+        <div class="instruction">✋ 左右移动手掌可以旋转视角</div>
+    </div>
+
+    <div id="video-container">
+        <video id="input-video" autoplay playsinline></video>
+    </div>
+    <div id="canvas-container"></div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+        import gsap from 'gsap';
+
+        // 配置参数
+        const CONFIG = {
+            particleCount: 1200, // 粒子数量，越多越卡但越好看
+            colors: { green: 0x2F5A2F, gold: 0xFFD700, red: 0xB22222 },
+            treeHeight: 25,
+            treeRadius: 10
+        };
+
+        const state = { mode: 'TREE', handDetected: false, isPinching: false };
+        let scene, camera, renderer, composer, controls;
+        let particles = [];
+        let photoParticles = [];
+        let time = 0;
+
+        // 初始化
+        async function init() {
+            const container = document.getElementById('canvas-container');
+            
+            // 1. 创建场景
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x050505, 0.02);
+
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.set(0, 0, 40);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(window.devicePixelRatio);
+            container.appendChild(renderer.domElement);
+
+            // 2. 灯光
+            scene.add(new THREE.AmbientLight(0xffffff, 0.2));
+            const pLight = new THREE.PointLight(CONFIG.colors.gold, 2, 100);
+            pLight.position.set(0, 10, 10);
+            scene.add(pLight);
+
+            // 3. 后处理（发光效果）
+            const renderScene = new RenderPass(scene, camera);
+            const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+            composer = new EffectComposer(renderer);
+            composer.addPass(renderScene);
+            composer.addPass(bloomPass);
+
+            // 4. 控制器
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.autoRotate = true;
+
+            // 5. 生成内容
+            createParticles();
+            loadUserPhoto(); // 加载你的图片
+
+            window.addEventListener('resize', onWindowResize);
+            animate();
+
+            // 6. 启动 MediaPipe 手势识别
+            await initMediaPipe();
+            document.getElementById('loading').style.display = 'none';
+        }
+
+        // 创建圣诞树粒子
+        function createParticles() {
+            const geometry = new THREE.SphereGeometry(0.3, 8, 8);
+            const matGreen = new THREE.MeshStandardMaterial({ color: CONFIG.colors.green, roughness: 0.8 });
+            const matGold = new THREE.MeshStandardMaterial({ color: CONFIG.colors.gold, roughness: 0.1, emissive: 0x222200 });
+
+            for (let i = 0; i < CONFIG.particleCount; i++) {
+                const isOrnament = Math.random() < 0.2;
+                const mesh = new THREE.Mesh(geometry, isOrnament ? matGold : matGreen);
+
+                // 计算树形位置 (圆锥体)
+                const y = (i / CONFIG.particleCount) * CONFIG.treeHeight - (CONFIG.treeHeight / 2);
+                const r = (1 - (y + CONFIG.treeHeight/2) / CONFIG.treeHeight) * CONFIG.treeRadius;
+                const angle = i * 0.5; // 黄金角排列
+
+                const treePos = new THREE.Vector3(Math.cos(angle)*r, y, Math.sin(angle)*r);
+                treePos.x += (Math.random()-0.5); // 随机抖动
+
+                // 计算散开位置 (球形)
+                const scatterPos = new THREE.Vector3(
+                    (Math.random()-0.5) * 50,
+                    (Math.random()-0.5) * 50,
+                    (Math.random()-0.5) * 50
+                );
+
+                mesh.position.copy(treePos);
+                scene.add(mesh);
+                particles.push({ mesh, treePos, scatterPos });
+            }
+        }
+
+        // --- 核心修改：加载你的图片 ---
+        function loadUserPhoto() {
+            const loader = new THREE.TextureLoader();
+            // 这里指定你的图片路径
+            loader.load('img/tree.jpg', (texture) => {
+                // 创建一个大的相框显示你的照片
+                const geometry = new THREE.PlaneGeometry(12, 16); // 调整尺寸
+                const material = new THREE.MeshBasicMaterial({ 
+                    map: texture, 
+                    side: THREE.DoubleSide, 
+                    transparent: true, 
+                    opacity: 0.9 
+                });
+                const mesh = new THREE.Mesh(geometry, material);
+                
+                // 初始位置：隐藏在树中间
+                const treePos = new THREE.Vector3(0, 0, 0);
+                // 散开位置：飞到镜头前
+                const scatterPos = new THREE.Vector3(0, 0, 15); 
+
+                mesh.position.copy(treePos);
+                mesh.scale.set(0, 0, 0); // 初始缩放为0（隐藏）
+                
+                scene.add(mesh);
+                photoParticles.push({ mesh, treePos, scatterPos });
+            }, undefined, (err) => {
+                console.error("图片加载失败，请确保 img/tree.jpg 存在", err);
+            });
+        }
+
+        // 状态切换动画
+        function triggerState(newState) {
+            if(state.mode === newState) return;
+            state.mode = newState;
+            
+            const duration = 1.5;
+            
+            // 粒子动画
+            particles.forEach(p => {
+                const target = newState === 'TREE' ? p.treePos : p.scatterPos;
+                gsap.to(p.mesh.position, {
+                    x: target.x, y: target.y, z: target.z,
+                    duration: duration + Math.random(),
+                    ease: "power2.inOut"
+                });
+            });
+
+            // 照片动画
+            photoParticles.forEach(p => {
+                if (newState === 'SCATTER' || newState === 'ZOOM') {
+                    // 炸开时：照片出现并放大
+                    gsap.to(p.mesh.position, { x: 0, y: 0, z: 20, duration: 2 });
+                    gsap.to(p.mesh.scale, { x: 1, y: 1, z: 1, duration: 2 });
+                    gsap.to(p.mesh.rotation, { y: 0, duration: 2}); // 正对屏幕
+                } else {
+                    // 变成树时：照片缩小藏起来
+                    gsap.to(p.mesh.scale, { x: 0, y: 0, z: 0, duration: 1 });
+                    gsap.to(p.mesh.position, { x: 0, y: 0, z: 0, duration: 1 });
+                }
+            });
+        }
+
+        // 主循环
+        function animate() {
+            requestAnimationFrame(animate);
+            time += 0.01;
+            controls.update();
+            composer.render();
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        // --- MediaPipe 手势识别逻辑 ---
+        async function initMediaPipe() {
+            // 动态加载 JS 库
+            const script1 = document.createElement('script');
+            script1.src = "https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js";
+            document.body.appendChild(script1);
+            
+            const script2 = document.createElement('script');
+            script2.src = "https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js";
+            document.body.appendChild(script2);
+
+            return new Promise((resolve) => {
+                script1.onload = () => {
+                    const hands = new window.Hands({locateFile: (file) => 
+                        `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+                    
+                    hands.setOptions({
+                        maxNumHands: 1,
+                        modelComplexity: 1,
+                        minDetectionConfidence: 0.7,
+                        minTrackingConfidence: 0.7
+                    });
+                    
+                    hands.onResults(onHandsResults);
+                    
+                    const videoElement = document.getElementById('input-video');
+                    const cameraUtils = new window.Camera(videoElement, {
+                        onFrame: async () => { await hands.send({image: videoElement}); },
+                        width: 320, height: 240
+                    });
+                    cameraUtils.start();
+                    resolve();
+                };
+            });
+        }
+
+        function onHandsResults(results) {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+                state.handDetected = true;
+                
+                // 简单的手势判定
+                const wrist = landmarks[0];
+                const fingers = [8, 12, 16, 20]; // 指尖
+                const pips = [6, 10, 14, 18];   // 指关节
+                
+                let extendedCount = 0;
+                for (let i = 0; i < 4; i++) {
+                    if (distance(landmarks[fingers[i]], wrist) > distance(landmarks[pips[i]], wrist)) {
+                        extendedCount++;
+                    }
+                }
+
+                // 捏合检测 (食指+大拇指)
+                const pinchDist = distance(landmarks[4], landmarks[8]);
+                const isPinching = pinchDist < 0.05;
+
+                // 状态机
+                if (isPinching) {
+                    triggerState('ZOOM'); // 捏合：看照片
+                } else if (extendedCount >= 4) {
+                    triggerState('SCATTER'); // 张开手：爆炸
+                } else if (extendedCount <= 1) {
+                    triggerState('TREE'); // 握拳：变成树
+                }
+                
+                // 控制旋转 (手掌左右移动)
+                const cx = landmarks[9].x; // 中指根部 x坐标
+                controls.autoRotate = false;
+                camera.position.x += (cx - 0.5) * 1; 
+
+            } else {
+                state.handDetected = false;
+                controls.autoRotate = true;
+            }
+        }
+
+        function distance(p1, p2) {
+            return Math.sqrt(Math.pow(p1.x - p2.x, 2) + Math.pow(p1.y - p2.y, 2));
+        }
+    </script>
+</body>
+</html>
